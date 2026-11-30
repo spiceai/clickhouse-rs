@@ -1,6 +1,10 @@
-use std::{fmt, mem, slice};
+use std::{fmt, mem, ptr, slice};
 
-use crate::types::{Marshal, StatBuffer, Unmarshal};
+use crate::{
+    binary::{ReadEx, MAX_RESERVATION},
+    errors::{DriverError, Result},
+    types::{Marshal, StatBuffer, Unmarshal},
+};
 
 #[derive(Clone)]
 pub struct List<T>
@@ -37,8 +41,26 @@ where
         }
     }
 
-    pub fn resize(&mut self, new_len: usize, value: T) {
-        self.data.resize(new_len, value);
+    /// Reads `size` values, growing the list as they are read.
+    pub(crate) fn read<R: ReadEx>(reader: &mut R, size: usize) -> Result<List<T>> {
+        let width = mem::size_of::<T>();
+        size.checked_mul(width).ok_or(DriverError::Deserialize(
+            "column size overflows usize".into(),
+        ))?;
+        let chunk = (MAX_RESERVATION / width.max(1)).max(1);
+        let mut list = List::<T>::with_capacity(size.min(chunk));
+        while list.len() < size {
+            let start = list.len();
+            let end = start + (size - start).min(chunk);
+            list.data.reserve(end - start);
+            // Zero bytes are a valid value of every element type a column holds.
+            unsafe {
+                ptr::write_bytes(list.data.as_mut_ptr().add(start), 0, end - start);
+                list.set_len(end);
+            }
+            reader.read_bytes(&mut list.as_mut()[start * width..])?;
+        }
+        Ok(list)
     }
 
     pub(super) unsafe fn set_len(&mut self, new_len: usize) {
@@ -60,6 +82,21 @@ where
             new_list.push(f(self.at(i)));
         }
         new_list
+    }
+}
+
+impl List<u64> {
+    /// Reads the end offsets of `rows` arrays and returns them with the element count.
+    pub(crate) fn read_offsets<R: ReadEx>(reader: &mut R, rows: usize) -> Result<(Self, usize)> {
+        let offsets = Self::read(reader, rows)?;
+        let mut end = 0;
+        for i in 0..offsets.len() {
+            if offsets.at(i) < end {
+                return Err(DriverError::Deserialize("array offsets decrease".into()).into());
+            }
+            end = offsets.at(i);
+        }
+        Ok((offsets, end as usize))
     }
 }
 

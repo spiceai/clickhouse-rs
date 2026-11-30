@@ -27,14 +27,7 @@ impl ArrayColumnData {
         rows: usize,
         tz: Tz,
     ) -> Result<Self> {
-        let mut offsets = List::with_capacity(rows);
-        offsets.resize(rows, 0_u64);
-        reader.read_bytes(offsets.as_mut())?;
-
-        let size = match rows {
-            0 => 0,
-            _ => offsets.at(rows - 1) as usize,
-        };
+        let (offsets, size) = List::read_offsets(reader, rows)?;
         let inner =
             <dyn ColumnData>::load_data::<ArcColumnWrapper, _>(reader, type_name, size, tz)?;
 

@@ -3,7 +3,7 @@ use std::cmp;
 
 use crate::{
     binary::{Encoder, ReadEx},
-    errors::Result,
+    errors::{DriverError, Result},
     types::{
         column::{
             column_data::{BoxColumnData, LowCardinalityAccessor},
@@ -40,14 +40,16 @@ impl FixedStringColumnData {
     }
 
     pub(crate) fn load<T: ReadEx>(reader: &mut T, size: usize, str_len: usize) -> Result<Self> {
-        let mut instance = Self::with_capacity(size, str_len);
-
-        for _ in 0..size {
-            let old_len = instance.buffer.len();
-            instance.buffer.resize(old_len + str_len, 0_u8);
-            reader.read_bytes(&mut instance.buffer[old_len..old_len + str_len])?;
+        if str_len == 0 {
+            return Err(
+                DriverError::Deserialize("FixedString needs a positive length".into()).into(),
+            );
         }
-
+        let len = size.checked_mul(str_len).ok_or(DriverError::Deserialize(
+            "column size overflows usize".into(),
+        ))?;
+        let mut instance = Self::with_capacity(0, str_len);
+        reader.read_bytes_to_vec(len, &mut instance.buffer)?;
         Ok(instance)
     }
 }

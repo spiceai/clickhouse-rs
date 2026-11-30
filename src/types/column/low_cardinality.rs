@@ -251,6 +251,11 @@ fn read_inner<R: ReadEx>(
     let inner = read_dictionary(reader, inner_type, new_index_column as usize, tz)?;
 
     let keys_rows: u64 = reader.read_scalar()?;
+    if keys_rows != size as u64 {
+        return Err(Error::Driver(DriverError::Deserialize(Cow::from(
+            "LowCardinality key count differs from the row count",
+        ))));
+    }
     let keys = LowCardinalityIndex::load(reader, keys_rows as usize, index_type)?;
     assert_eq!(flags, keys.get_flags());
 

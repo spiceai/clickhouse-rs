@@ -7,7 +7,7 @@ use std::{
 
 use crate::{
     binary::{Encoder, ReadEx},
-    errors::Result,
+    errors::{DriverError, Result},
     types::{
         column::{column_data::BoxColumnData, nullable::NullableColumnData, ColumnWrapper},
         SqlType, Value, ValueRef,
@@ -272,8 +272,11 @@ impl<V: IpVersion> IpColumnData<V> {
     }
 
     pub(crate) fn load<R: ReadEx>(reader: &mut R, size: usize) -> Result<Self> {
-        let mut inner = vec![0; size * V::size()];
-        reader.read_bytes(inner.as_mut())?;
+        let len = size.checked_mul(V::size()).ok_or(DriverError::Deserialize(
+            "column size overflows usize".into(),
+        ))?;
+        let mut inner = Vec::new();
+        reader.read_bytes_to_vec(len, &mut inner)?;
 
         Ok(Self {
             inner,

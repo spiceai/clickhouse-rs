@@ -445,7 +445,156 @@ fn text_cells<K: ColumnType>(data: &Column<K>) -> Vec<String> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::{row, types::column::datetime64::DEFAULT_TZ};
+    use crate::{
+        alloc_probe::largest_allocation, binary::MAX_RESERVATION, row,
+        types::column::datetime64::DEFAULT_TZ,
+    };
+
+    /// A block of one column named `c` that declares `rows` rows, followed by `data`.
+    fn one_column_block(type_name: &str, rows: usize, data: &[u8]) -> Vec<u8> {
+        let mut encoder = Encoder::new();
+        BlockInfo::default().write(&mut encoder);
+        encoder.uvarint(1);
+        encoder.uvarint(rows as u64);
+        encoder.string("c");
+        encoder.string(type_name);
+        encoder.write_bytes(data);
+        encoder.get_buffer()
+    }
+
+    #[test]
+    fn a_block_declaring_more_rows_than_arrived_reserves_at_most_the_bound() {
+        // One row more than the bound holds for a one-byte column.
+        let rows = MAX_RESERVATION + 1;
+        let mut cases: Vec<(&str, usize, Vec<u8>)> = [
+            "UInt8",
+            "UInt64",
+            "Date",
+            "DateTime64(3, 'UTC')",
+            "String",
+            "Nullable(UInt8)",
+            "FixedString(4)",
+            "IPv6",
+            "Array(UInt8)",
+            "Map(String, UInt8)",
+        ]
+        .into_iter()
+        .map(|type_name| (type_name, rows, vec![1; 64]))
+        .collect();
+        // One array whose offset declares one element more than the bound holds.
+        let mut nested = ((MAX_RESERVATION / 8 + 1) as u64).to_le_bytes().to_vec();
+        nested.extend([1; 64]);
+        cases.push(("Array(UInt64)", 1, nested));
+
+        for (type_name, rows, data) in cases {
+            let source = one_column_block(type_name, rows, &data);
+            let (result, largest) = largest_allocation(|| {
+                Block::<Simple>::load(&mut Cursor::new(&source), Tz::UTC, false)
+            });
+            assert!(result.unwrap_err().is_would_block(), "{type_name}");
+            assert!(
+                largest <= MAX_RESERVATION,
+                "{type_name} reserved {largest} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn a_block_whose_sizes_cannot_hold_data_is_refused() {
+        let decreasing: Vec<u8> = [2_u64, 1].into_iter().flat_map(u64::to_le_bytes).collect();
+        for (type_name, rows, data) in [
+            ("Array(UInt8)", 2, decreasing.clone()),
+            ("Map(UInt8, UInt8)", 2, decreasing),
+            ("FixedString(0)", 3, Vec::new()),
+            ("FixedString(16)", usize::MAX / 8, Vec::new()),
+            ("IPv6", usize::MAX / 8, Vec::new()),
+            ("UInt64", usize::MAX / 4, Vec::new()),
+            // Version 1, a `UInt8` index with its own keys, an empty dictionary, and fewer
+            // or more keys than rows.
+            (
+                "LowCardinality(UInt8)",
+                1,
+                [1_u64, 0x600, 0, 0]
+                    .into_iter()
+                    .flat_map(u64::to_le_bytes)
+                    .collect(),
+            ),
+            (
+                "LowCardinality(UInt8)",
+                1,
+                [1_u64, 0x600, 0, 2]
+                    .into_iter()
+                    .flat_map(u64::to_le_bytes)
+                    .chain([0, 0])
+                    .collect(),
+            ),
+        ] {
+            let source = one_column_block(type_name, rows, &data);
+            let err = Block::<Simple>::load(&mut Cursor::new(&source), Tz::UTC, false)
+                .map(|_| ())
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Error::Driver(crate::errors::DriverError::Deserialize(_))
+                ),
+                "{type_name}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_block_waits_for_its_last_row() {
+        let rows = 3 * MAX_RESERVATION / 8 + 1;
+        let data: Vec<u8> = (0..rows as u64).flat_map(u64::to_le_bytes).collect();
+
+        let source = one_column_block("UInt64", rows + 1, &data);
+        let err = Block::<Simple>::load(&mut Cursor::new(&source), Tz::UTC, false).unwrap_err();
+        assert!(err.is_would_block());
+
+        let source = one_column_block("UInt64", rows, &data);
+        let block = Block::<Simple>::load(&mut Cursor::new(&source), Tz::UTC, false).unwrap();
+        let values: Vec<u64> = block
+            .get_column("c")
+            .unwrap()
+            .iter::<u64>()
+            .unwrap()
+            .copied()
+            .collect();
+        assert_eq!(values, (0..rows as u64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_block_with_a_string_longer_than_the_bound_decodes_once_it_arrives() {
+        // Letters from a linear congruential sequence, which LZ4 cannot shrink much, so the
+        // compressed frame is also longer than the bound.
+        let mut state = 1_u32;
+        let value: String = (0..3 * MAX_RESERVATION + 1)
+            .map(|_| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                char::from(b'a' + (state >> 16) as u8 % 26)
+            })
+            .collect();
+        let block = Block::<Simple>::new()
+            .column("s", vec![value.as_str(), "short"])
+            .column("n", vec![Some(1_u32), None]);
+
+        for compress in [false, true] {
+            let mut encoder = Encoder::new();
+            block.write(&mut encoder, compress);
+            let source = encoder.get_buffer();
+            assert!(source.len() > MAX_RESERVATION, "compress={compress}");
+
+            let short = &source[..source.len() - 1];
+            let err =
+                Block::<Simple>::load(&mut Cursor::new(short), Tz::UTC, compress).unwrap_err();
+            assert!(err.is_would_block(), "compress={compress}");
+
+            let loaded =
+                Block::<Simple>::load(&mut Cursor::new(&source), Tz::UTC, compress).unwrap();
+            assert_eq!(loaded, block, "compress={compress}");
+        }
+    }
 
     #[test]
     fn test_write_default() {
