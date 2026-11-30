@@ -4,12 +4,13 @@ use std::{io::Write, string::ToString, sync::Arc};
 use either::Either;
 
 use crate::{
-    binary::{Encoder, ReadEx},
+    binary::{Encoder, ReadEx, MAX_RESERVATION},
     errors::Result,
     types::{
         column::{
             array::ArrayColumnData, column_data::LowCardinalityAccessor, list::List,
-            nullable::NullableColumnData, ArcColumnWrapper, ColumnWrapper, StringPool,
+            nullable::NullableColumnData, string_pool::AVG_STR_SIZE, ArcColumnWrapper,
+            ColumnWrapper, StringPool,
         },
         Column, ColumnType, FromSql, SqlType, Value, ValueRef,
     },
@@ -36,7 +37,8 @@ impl StringColumnData {
     }
 
     pub(crate) fn load<T: ReadEx>(reader: &mut T, size: usize) -> Result<Self> {
-        let mut data = Self::with_capacity(size);
+        // The pool reserves memory for every row it expects before any string arrives.
+        let mut data = Self::with_capacity(size.min(MAX_RESERVATION / AVG_STR_SIZE));
 
         for _ in 0..size {
             reader.read_str_into_buffer(&mut data.pool)?;

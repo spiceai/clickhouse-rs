@@ -1,6 +1,6 @@
 use std::{io::Write, slice};
 
-const AVG_STR_SIZE: usize = 80;
+pub(crate) const AVG_STR_SIZE: usize = 80;
 
 #[derive(Copy, Clone)]
 struct StringPtr {
@@ -67,6 +67,18 @@ impl StringPool {
         }
 
         self.try_allocate(size).unwrap()
+    }
+
+    /// Adds a string that is already in its own buffer.
+    pub(crate) fn push(&mut self, value: Vec<u8>) {
+        let len = value.len();
+        self.chunks.push(value);
+        self.pointers.push(StringPtr {
+            chunk: self.chunks.len() - 1,
+            shift: 0,
+            len,
+        });
+        self.position = len;
     }
 
     fn free_space(&self) -> usize {

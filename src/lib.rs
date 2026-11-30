@@ -135,6 +135,8 @@ pub use crate::{
 use crate::types::query_result_owned::QueryResultOwned;
 use crate::types::query_result_owned::stream_blocks::BlockStreamOwned;
 
+#[cfg(test)]
+mod alloc_probe;
 mod binary;
 mod client_info;
 mod connecting_stream;
