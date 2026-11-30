@@ -275,8 +275,7 @@ impl<V: IpVersion> IpColumnData<V> {
         let len = size.checked_mul(V::size()).ok_or(DriverError::Deserialize(
             "column size overflows usize".into(),
         ))?;
-        let mut inner = Vec::new();
-        reader.read_bytes_to_vec(len, &mut inner)?;
+        let inner = reader.read_vec(len)?;
 
         Ok(Self {
             inner,

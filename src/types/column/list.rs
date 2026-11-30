@@ -41,7 +41,8 @@ where
         }
     }
 
-    /// Reads `size` values, growing the list as they are read.
+    /// Reads `size` values, growing the list as they are read, and returns it without spare
+    /// capacity.
     pub(crate) fn read<R: ReadEx>(reader: &mut R, size: usize) -> Result<List<T>> {
         let width = mem::size_of::<T>();
         size.checked_mul(width).ok_or(DriverError::Deserialize(
@@ -60,6 +61,7 @@ where
             }
             reader.read_bytes(&mut list.as_mut()[start * width..])?;
         }
+        list.data.shrink_to_fit();
         Ok(list)
     }
 
@@ -134,9 +136,25 @@ where
 #[cfg(test)]
 mod test {
     use rand::random;
+    use std::io::Cursor;
 
     use super::*;
     use std::f64::EPSILON;
+
+    #[test]
+    fn a_read_just_over_the_bound_keeps_no_spare_capacity() {
+        let len = MAX_RESERVATION + 1;
+        let bytes = vec![7_u8; len];
+        let buf = Cursor::new(&bytes).read_vec(len).unwrap();
+        assert_eq!(buf, bytes);
+        assert_eq!(buf.capacity(), buf.len());
+
+        let rows = MAX_RESERVATION / 8 + 1;
+        let source: Vec<u8> = (0..rows as u64).flat_map(u64::to_le_bytes).collect();
+        let list = List::<u64>::read(&mut Cursor::new(&source), rows).unwrap();
+        assert_eq!(list.at(rows - 1), rows as u64 - 1);
+        assert_eq!(list.data.capacity(), list.len());
+    }
 
     #[test]
     fn test_push_and_len() {

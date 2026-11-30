@@ -48,9 +48,8 @@ impl FixedStringColumnData {
         let len = size.checked_mul(str_len).ok_or(DriverError::Deserialize(
             "column size overflows usize".into(),
         ))?;
-        let mut instance = Self::with_capacity(0, str_len);
-        reader.read_bytes_to_vec(len, &mut instance.buffer)?;
-        Ok(instance)
+        let buffer = reader.read_vec(len)?;
+        Ok(Self { buffer, str_len })
     }
 }
 

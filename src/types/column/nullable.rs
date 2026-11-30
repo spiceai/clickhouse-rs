@@ -27,8 +27,7 @@ impl NullableColumnData {
         size: usize,
         tz: Tz,
     ) -> Result<Self> {
-        let mut nulls = Vec::new();
-        reader.read_bytes_to_vec(size, &mut nulls)?;
+        let nulls = reader.read_vec(size)?;
         let inner =
             <dyn ColumnData>::load_data::<ArcColumnWrapper, _>(reader, type_name, size, tz)?;
         Ok(NullableColumnData { inner, nulls })
