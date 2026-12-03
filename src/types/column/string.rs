@@ -43,6 +43,7 @@ impl StringColumnData {
         for _ in 0..size {
             reader.read_str_into_buffer(&mut data.pool)?;
         }
+        data.pool.shrink_to_fit();
 
         Ok(data)
     }
@@ -254,5 +255,22 @@ impl<K: ColumnType> ColumnData for StringAdapter<K> {
 
     fn get_timezone(&self) -> Option<Tz> {
         None
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn a_loaded_string_column_keeps_no_spare_index_capacity() {
+        // One row more than the pool reserves before any string arrives.
+        let rows = MAX_RESERVATION / AVG_STR_SIZE + 1;
+        let source: Vec<u8> = [1_u8, b'a'].repeat(rows);
+        let data = StringColumnData::load(&mut Cursor::new(&source), rows).unwrap();
+        assert_eq!(data.pool.len(), rows);
+        assert_eq!(data.pool.index_capacity(), rows);
     }
 }

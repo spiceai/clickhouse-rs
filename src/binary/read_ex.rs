@@ -24,6 +24,9 @@ pub(crate) trait ReadEx {
     fn read_str_into_buffer(&mut self, pool: &mut StringPool) -> Result<()>;
     /// Appends `len` bytes to `buf`, growing it as the bytes are read.
     fn read_bytes_to_vec(&mut self, len: usize, buf: &mut Vec<u8>) -> Result<()>;
+    /// Reads `len` bytes into a new vector that grows as the bytes are read and ends without
+    /// spare capacity.
+    fn read_vec(&mut self, len: usize) -> Result<Vec<u8>>;
 }
 
 const MAX_STACK_BUFFER_LEN: usize = 1024;
@@ -113,9 +116,7 @@ where
             let buffer = pool.allocate(str_len);
             self.read_bytes(buffer)?;
         } else {
-            let mut value = Vec::new();
-            self.read_bytes_to_vec(str_len, &mut value)?;
-            pool.push(value);
+            pool.push(self.read_vec(str_len)?);
         }
         Ok(())
     }
@@ -130,6 +131,13 @@ where
             remaining -= chunk;
         }
         Ok(())
+    }
+
+    fn read_vec(&mut self, len: usize) -> Result<Vec<u8>> {
+        let mut buf = Vec::with_capacity(len.min(MAX_RESERVATION));
+        self.read_bytes_to_vec(len, &mut buf)?;
+        buf.shrink_to_fit();
+        Ok(buf)
     }
 }
 

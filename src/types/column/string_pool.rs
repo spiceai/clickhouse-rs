@@ -69,6 +69,16 @@ impl StringPool {
         self.try_allocate(size).unwrap()
     }
 
+    /// Drops the spare capacity of the string index.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.pointers.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn index_capacity(&self) -> usize {
+        self.pointers.capacity()
+    }
+
     /// Adds a string that is already in its own buffer.
     pub(crate) fn push(&mut self, value: Vec<u8>) {
         let len = value.len();
