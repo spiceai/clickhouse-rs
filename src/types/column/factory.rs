@@ -10,7 +10,7 @@ use combine::{
 
 use crate::{
     binary::ReadEx,
-    errors::Result,
+    errors::{Error, Result},
     types::{
         column::{
             array::ArrayColumnData,
@@ -613,7 +613,7 @@ fn parse_low_cardinality(source: &str) -> Option<&str> {
 fn get_timezone(timezone: &Option<String>, tz: Tz) -> Result<Tz> {
     match timezone {
         None => Ok(tz),
-        Some(t) => Ok(t.parse()?),
+        Some(t) => t.parse::<Tz>().map_err(|e| Error::from(e.to_string())),
     }
 }
 
