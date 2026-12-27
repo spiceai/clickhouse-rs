@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     io::ErrorKind,
     pin::Pin,
     task::{self, Poll},
@@ -77,12 +76,8 @@ impl Stream for BlockStreamOwned {
         loop {
             match self.state {
                 BlockStreamState::Reading => {}
-                BlockStreamState::Finished => return Poll::Ready(None),
-                BlockStreamState::Error => {
-                    return Poll::Ready(Some(Err(Error::Other(Cow::Borrowed(
-                        "Attempt to read from broken transport",
-                    )))));
-                }
+                // An error is reported once, when it happens.
+                BlockStreamState::Finished | BlockStreamState::Error => return Poll::Ready(None),
             };
 
             let packet = match self.inner.poll_next_unpin(cx) {
@@ -190,10 +185,14 @@ mod test {
             let mut handle = pool.get_handle().await.unwrap();
             let error = if owned {
                 let mut blocks = handle.query_owned("SELECT c").stream_blocks();
-                blocks.next().await.unwrap().map(|_| ())
+                let result = blocks.next().await.unwrap().map(|_| ());
+                assert!(blocks.next().await.is_none(), "the error is reported once");
+                result
             } else {
-                let result = handle.query("SELECT c").fetch_all().await.map(|_| ());
-                drop(handle);
+                let query = handle.query("SELECT c");
+                let mut blocks = query.stream_blocks();
+                let result = blocks.next().await.unwrap().map(|_| ());
+                assert!(blocks.next().await.is_none(), "the error is reported once");
                 result
             }
             .unwrap_err();

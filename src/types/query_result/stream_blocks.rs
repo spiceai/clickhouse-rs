@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     io::ErrorKind,
     pin::Pin,
     task::{self, Poll},
@@ -77,12 +76,8 @@ impl<'a> Stream for BlockStream<'a> {
         loop {
             match self.state {
                 BlockStreamState::Reading => {}
-                BlockStreamState::Finished => return Poll::Ready(None),
-                BlockStreamState::Error => {
-                    return Poll::Ready(Some(Err(Error::Other(Cow::Borrowed(
-                        "Attempt to read from broken transport",
-                    )))))
-                }
+                // An error is reported once, when it happens.
+                BlockStreamState::Finished | BlockStreamState::Error => return Poll::Ready(None),
             };
 
             let packet = match self.inner.poll_next_unpin(cx) {
