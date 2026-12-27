@@ -62,10 +62,13 @@ impl Default for Decimal {
 
 impl Hash for Decimal {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.underlying.hash(state);
-        self.nobits.hash(state);
-        self.precision.hash(state);
-        self.scale.hash(state);
+        // Equality compares the number, so 1.5 and 1.50 hash alike.
+        let (mut underlying, mut scale) = (self.underlying, self.scale);
+        while scale > 0 && underlying % 10 == 0 {
+            underlying /= 10;
+            scale -= 1;
+        }
+        (underlying, scale).hash(state);
     }
 }
 
@@ -291,6 +294,34 @@ mod test {
 
         assert_eq!(Decimal::of(2.0_f64, 2), Decimal::of(2.0_f64, 4));
         assert_ne!(Decimal::of(3.0_f64, 2), Decimal::of(2.0_f64, 4));
+    }
+
+    #[test]
+    fn equal_values_are_the_same_map_key() {
+        use crate::types::{Value, ValueRef};
+        use std::collections::HashMap;
+
+        let decoded = |underlying, scale| Decimal {
+            underlying,
+            nobits: NoBits::N32,
+            precision: 9,
+            scale,
+        };
+        for (stored, same) in [
+            (decoded(150, 2), Decimal::new(150, 2)),
+            (decoded(150, 2), Decimal::new(15, 1)),
+            (decoded(-150, 2), Decimal::new(-15_000, 4)),
+            (decoded(0, 2), Decimal::new(0, 0)),
+        ] {
+            let map = HashMap::from([(Value::Decimal(stored.clone()), 1)]);
+            assert_eq!(map.get(&Value::Decimal(same.clone())), Some(&1), "{same}");
+            let map = HashMap::from([(ValueRef::Decimal(stored), 1)]);
+            assert_eq!(
+                map.get(&ValueRef::Decimal(same.clone())),
+                Some(&1),
+                "{same}"
+            );
+        }
     }
 
     #[test]
