@@ -548,7 +548,7 @@ mod test {
 
     #[test]
     fn a_decimal_of_more_than_18_digits_decodes_exactly() {
-        use crate::types::{Decimal, WideDecimal};
+        use crate::types::{Decimal, Value, WideDecimal};
 
         let mut data = vec![0_u8, 0, 1];
         data.extend((-99_999_999_999_999_999_999_999_999_999_999_999_999_i128).to_le_bytes());
@@ -591,12 +591,26 @@ mod test {
             "[-0.01, 100000000000000000000000000000000000000.00]"
         );
 
-        // Blocks are joined through the column built from the type, not from the bytes.
-        let joined = Block::concat(&[block.clone(), block]);
-        assert_eq!(joined.row_count(), 2);
+        // A block built from values writes the bytes it loads from.
+        let wide = |unscaled: [u8; 32], precision| {
+            Value::from(WideDecimal::new(unscaled, precision, 2).unwrap())
+        };
+        let mut built = Block::<Simple>::new();
+        built
+            .push(row! { d38: wide([0xff; 32], 38), d76: wide(ten_to_the_40, 76) })
+            .unwrap();
+        built
+            .push(row! { d38: wide([0; 32], 38), d76: wide([0xff; 32], 76) })
+            .unwrap();
+        let mut encoder = Encoder::new();
+        built.write(&mut encoder, false);
+        let source = encoder.get_buffer();
+        let loaded = Block::<Simple>::load(&mut Cursor::new(&source), Tz::UTC, false).unwrap();
+        assert_eq!(loaded, built);
+        assert_eq!(loaded.get::<Cell, _>(0, "d38").unwrap().0, "-0.01");
         assert_eq!(
-            joined.get::<Cell, _>(1, "c").unwrap().0,
-            "[-0.01, 100000000000000000000000000000000000000.00]"
+            loaded.get::<Cell, _>(0, "d76").unwrap().0,
+            "100000000000000000000000000000000000000.00"
         );
     }
 
@@ -606,7 +620,10 @@ mod test {
 
         for (type_name, key) in [
             ("Map(Decimal(9, 2), UInt8)", 150_i32.to_le_bytes().to_vec()),
-            ("Map(Decimal(38, 2), UInt8)", 150_i128.to_le_bytes().to_vec()),
+            (
+                "Map(Decimal(38, 2), UInt8)",
+                150_i128.to_le_bytes().to_vec(),
+            ),
         ] {
             let mut data = 1_u64.to_le_bytes().to_vec();
             data.extend(&key);
@@ -620,7 +637,11 @@ mod test {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
-            assert_eq!(entries, [("1.50".to_string(), "7".to_string())], "{type_name}");
+            assert_eq!(
+                entries,
+                [("1.50".to_string(), "7".to_string())],
+                "{type_name}"
+            );
         }
     }
 
