@@ -34,12 +34,13 @@ pub(crate) enum BlockStreamState {
 
 impl<'a> Drop for BlockStream<'a> {
     fn drop(&mut self) {
+        // However the stream ended, the client can run another query.
+        if !self.client.pool.is_attached() && self.client.pool.is_some() {
+            self.client.pool.attach();
+        }
+
         match self.state {
             BlockStreamState::Reading => {
-                if !self.client.pool.is_attached() {
-                    self.client.pool.attach();
-                }
-
                 if let Some(mut transport) = self.inner.take_transport() {
                     transport.inconsistent = true;
                     self.client.inner = Some(transport);
