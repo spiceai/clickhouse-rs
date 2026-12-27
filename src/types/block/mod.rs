@@ -600,6 +600,38 @@ mod test {
         );
     }
 
+    #[test]
+    fn a_map_with_decimal_keys_converts_to_an_owned_value() {
+        use crate::types::Value;
+
+        for (type_name, key) in [
+            ("Map(Decimal(9, 2), UInt8)", 150_i32.to_le_bytes().to_vec()),
+            ("Map(Decimal(38, 2), UInt8)", 150_i128.to_le_bytes().to_vec()),
+        ] {
+            let mut data = 1_u64.to_le_bytes().to_vec();
+            data.extend(&key);
+            data.push(7);
+            let source = one_column_block(type_name, 1, &data);
+            let block = Block::<Simple>::load(&mut Cursor::new(&source), Tz::UTC, false).unwrap();
+            let Value::Map(_, _, entries) = block.get::<Owned, _>(0, "c").unwrap().0 else {
+                panic!("{type_name} is not a map");
+            };
+            let entries: Vec<_> = entries
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            assert_eq!(entries, [("1.50".to_string(), "7".to_string())], "{type_name}");
+        }
+    }
+
+    struct Owned(crate::types::Value);
+
+    impl<'a> crate::types::FromSql<'a> for Owned {
+        fn from_sql(value: crate::types::ValueRef<'a>) -> crate::types::FromSqlResult<Self> {
+            Ok(Owned(value.into()))
+        }
+    }
+
     /// The text of a value of any type.
     struct Cell(String);
 

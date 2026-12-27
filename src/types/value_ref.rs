@@ -75,6 +75,10 @@ impl<'a> Hash for ValueRef<'a> {
             Self::UInt32(i) => i.hash(state),
             Self::UInt64(i) => i.hash(state),
             Self::UInt128(i) => i.hash(state),
+            Self::Decimal(d) => d.hash(state),
+            Self::WideDecimal(stored, precision, scale) => {
+                WideDecimal::from_stored(stored, *precision, *scale).hash(state)
+            }
             _ => unimplemented!(),
         }
     }

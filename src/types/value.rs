@@ -77,6 +77,8 @@ impl Hash for Value {
             Self::UInt32(i) => i.hash(state),
             Self::UInt64(i) => i.hash(state),
             Self::UInt128(i) => i.hash(state),
+            Self::Decimal(d) => d.hash(state),
+            Self::WideDecimal(d) => d.hash(state),
             Self::Date(d) => d.hash(state),
             Self::Date32(d) => d.hash(state),
             Self::DateTime(t, _) => t.hash(state),

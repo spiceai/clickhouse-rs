@@ -317,7 +317,7 @@ fn parse_map_type(source: &str) -> Option<(&str, &str)> {
     }
 
     let body = &source[4..source.len() - 1];
-    let comma_pos = body.chars().position(|c| c == ',')?;
+    let comma_pos = *top_level_offsets(body, ',').first()?;
 
     let key = body[0..comma_pos].trim();
     let value = body[comma_pos + 1..].trim();
