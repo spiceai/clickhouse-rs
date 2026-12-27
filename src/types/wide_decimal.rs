@@ -1,10 +1,13 @@
-use std::fmt;
+use std::{
+    fmt,
+    hash::{Hash, Hasher},
+};
 
 /// A `Decimal(P, S)` value of more than 18 digits, which [`Decimal`](crate::types::Decimal)
 /// cannot hold.
 ///
 /// ClickHouse stores up to 38 digits in 16 bytes and up to 76 in 32.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Copy, Clone, Debug)]
 pub struct WideDecimal {
     unscaled: [u8; 32],
     precision: u8,
@@ -63,8 +66,9 @@ impl WideDecimal {
     }
 }
 
-impl fmt::Display for WideDecimal {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+impl WideDecimal {
+    /// Whether the value is negative, and the digits of its unscaled integer, last digit first.
+    fn digits(&self) -> (bool, Vec<u8>) {
         let negative = self.unscaled[31] & 0x80 != 0;
         let mut magnitude = self.unscaled;
         if negative {
@@ -82,8 +86,45 @@ impl fmt::Display for WideDecimal {
                 *byte = (dividend / 10) as u8;
                 remainder = dividend % 10;
             }
-            digits.push(b'0' + remainder as u8);
+            digits.push(remainder as u8);
         }
+        (negative, digits)
+    }
+
+    /// The number without the zeros at the end of its fraction: 1.50 is 1.5.
+    fn normalized(&self) -> (bool, Vec<u8>, usize) {
+        let (negative, mut digits) = self.digits();
+        let scale = usize::from(self.scale);
+        let zeros = digits.iter().take_while(|digit| **digit == 0).count();
+        let dropped = if digits.is_empty() {
+            scale
+        } else {
+            zeros.min(scale)
+        };
+        digits.drain(..dropped.min(digits.len()));
+        (negative, digits, scale - dropped)
+    }
+}
+
+/// Compares the numbers, as [`Decimal`](crate::types::Decimal) does.
+impl PartialEq for WideDecimal {
+    fn eq(&self, other: &Self) -> bool {
+        self.normalized() == other.normalized()
+    }
+}
+
+impl Eq for WideDecimal {}
+
+impl Hash for WideDecimal {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.normalized().hash(state);
+    }
+}
+
+impl fmt::Display for WideDecimal {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let (negative, digits) = self.digits();
+        let mut digits: Vec<u8> = digits.into_iter().map(|digit| b'0' + digit).collect();
         let scale = usize::from(self.scale);
         digits.resize(digits.len().max(scale + 1), b'0');
         if scale > 0 {
@@ -136,6 +177,30 @@ mod test {
             WideDecimal::new(bytes, 76, 0).map(|v| v.to_string()),
             Some(min.to_string())
         );
+    }
+
+    #[test]
+    fn equal_values_are_the_same_map_key() {
+        use crate::types::{Value, ValueRef};
+        use std::collections::HashMap;
+
+        for (stored, same) in [
+            (wide(150, 38, 2), wide(15, 38, 1)),
+            (wide(150, 38, 2), wide(150, 39, 2)),
+            (wide(-150, 38, 2), wide(-15_000, 76, 4)),
+            (wide(0, 38, 2), wide(0, 39, 0)),
+            (wide(100, 38, 0), wide(1000, 38, 1)),
+        ] {
+            let map = HashMap::from([(Value::from(stored), 1)]);
+            assert_eq!(map.get(&Value::from(same)), Some(&1), "{stored} {same}");
+            let (stored, same) = (Value::from(stored), Value::from(same));
+            let map = HashMap::from([(ValueRef::from(&stored), 1)]);
+            assert_eq!(map.get(&ValueRef::from(&same)), Some(&1), "{stored} {same}");
+        }
+        for (a, b) in [(150, 151), (150, -150), (150, 1500), (0, 1)] {
+            assert_ne!(wide(a, 38, 2), wide(b, 38, 2));
+        }
+        assert_ne!(wide(100, 38, 0), wide(1, 38, 0));
     }
 
     #[test]
