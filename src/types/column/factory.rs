@@ -30,9 +30,11 @@ use crate::{
             simple_agg_func::SimpleAggregateFunctionColumnData,
             string::StringColumnData,
             tuple::TupleColumnData,
+            wide_decimal::WideDecimalColumnData,
             ArcColumnWrapper, BoxColumnWrapper, ColumnWrapper,
         },
         decimal::NoBits,
+        wide_decimal::wide_decimal_width,
         DateTimeType, SimpleAggFunc,
     },
     SqlType,
@@ -93,10 +95,19 @@ impl dyn ColumnData {
                     W::wrap(MapColumnData::load(reader, inner_type, size, tz)?)
                 } else if let Some(elements) = parse_tuple_type(type_name) {
                     W::wrap(TupleColumnData::load(reader, elements, size, tz)?)
-                } else if let Some((precision, scale, nobits)) = parse_decimal(type_name) {
-                    W::wrap(DecimalColumnData::load(
-                        reader, precision, scale, nobits, size, tz,
-                    )?)
+                } else if let Some((precision, scale)) = parse_decimal(type_name) {
+                    if let Some(nobits) = NoBits::from_precision(precision) {
+                        W::wrap(DecimalColumnData::load(
+                            reader, precision, scale, nobits, size, tz,
+                        )?)
+                    } else if let Some(width) = wide_decimal_width(precision) {
+                        W::wrap(WideDecimalColumnData::load(
+                            reader, size, width, precision, scale,
+                        )?)
+                    } else {
+                        let message = format!("Unsupported column type \"{type_name}\".");
+                        return Err(message.into());
+                    }
                 } else if let Some(items) = parse_enum8(type_name) {
                     W::wrap(Enum8ColumnData::load(reader, items, size, tz)?)
                 } else if let Some(items) = parse_enum16(type_name) {
@@ -179,6 +190,12 @@ impl dyn ColumnData {
                     )?,
                     func,
                 })
+            }
+            SqlType::Decimal(precision, scale) if wide_decimal_width(precision).is_some() => {
+                let width = wide_decimal_width(precision).unwrap();
+                W::wrap(WideDecimalColumnData::with_capacity(
+                    capacity, width, precision, scale,
+                ))
             }
             SqlType::Decimal(precision, scale) => {
                 let nobits = NoBits::from_precision(precision).unwrap();
@@ -381,7 +398,7 @@ fn parse_simple_agg_fun(source: &str) -> Option<(SimpleAggFunc, &str)> {
     Some((func, agg_type))
 }
 
-fn parse_decimal(source: &str) -> Option<(u8, u8, NoBits)> {
+fn parse_decimal(source: &str) -> Option<(u8, u8)> {
     if source.len() < 12 {
         return None;
     }
@@ -390,7 +407,6 @@ fn parse_decimal(source: &str) -> Option<(u8, u8, NoBits)> {
         return None;
     }
 
-    let mut nobits = None;
     let mut precision = None;
     let mut scale = None;
 
@@ -400,12 +416,10 @@ fn parse_decimal(source: &str) -> Option<(u8, u8, NoBits)> {
         if *byte == b'(' {
             match &source.as_bytes()[..idx] {
                 b"Decimal" => {}
-                b"Decimal32" => {
-                    nobits = Some(NoBits::N32);
-                }
-                b"Decimal64" => {
-                    nobits = Some(NoBits::N64);
-                }
+                b"Decimal32" => precision = Some(9),
+                b"Decimal64" => precision = Some(18),
+                b"Decimal128" => precision = Some(38),
+                b"Decimal256" => precision = Some(76),
                 _ => return None,
             }
             params_indexes.0 = Some(idx);
@@ -420,7 +434,7 @@ fn parse_decimal(source: &str) -> Option<(u8, u8, NoBits)> {
         _ => return None,
     };
 
-    match nobits {
+    match precision {
         Some(_) => {
             scale = (source[params_indexes.0 + 1..params_indexes.1])
                 .parse()
@@ -441,21 +455,8 @@ fn parse_decimal(source: &str) -> Option<(u8, u8, NoBits)> {
         }
     }
 
-    match (precision, scale, nobits) {
-        (Some(precision), Some(scale), None) => {
-            if scale > precision {
-                return None;
-            }
-
-            NoBits::from_precision(precision).map(|nobits| (precision, scale, nobits))
-        }
-        (None, Some(scale), Some(bits)) => {
-            let precision = match bits {
-                NoBits::N32 => 9,
-                NoBits::N64 => 18,
-            };
-            Some((precision, scale, bits))
-        }
+    match (precision, scale) {
+        (Some(precision), Some(scale)) if scale <= precision => Some((precision, scale)),
         _ => None,
     }
 }
@@ -623,15 +624,17 @@ mod test {
 
     #[test]
     fn test_parse_decimal() {
-        assert_eq!(parse_decimal("Decimal(9, 4)"), Some((9, 4, NoBits::N32)));
-        assert_eq!(parse_decimal("Decimal(10, 4)"), Some((10, 4, NoBits::N64)));
-        assert_eq!(parse_decimal("Decimal(20, 4)"), None);
+        assert_eq!(parse_decimal("Decimal(9, 4)"), Some((9, 4)));
+        assert_eq!(parse_decimal("Decimal(10, 4)"), Some((10, 4)));
+        assert_eq!(parse_decimal("Decimal(20, 4)"), Some((20, 4)));
         assert_eq!(parse_decimal("Decimal(2000, 4)"), None);
         assert_eq!(parse_decimal("Decimal(3, 4)"), None);
         assert_eq!(parse_decimal("Decimal(20, -4)"), None);
         assert_eq!(parse_decimal("Decimal(0)"), None);
         assert_eq!(parse_decimal("Decimal(1, 2, 3)"), None);
-        assert_eq!(parse_decimal("Decimal64(9)"), Some((18, 9, NoBits::N64)));
+        assert_eq!(parse_decimal("Decimal64(9)"), Some((18, 9)));
+        assert_eq!(parse_decimal("Decimal128(9)"), Some((38, 9)));
+        assert_eq!(parse_decimal("Decimal256(9)"), Some((76, 9)));
     }
 
     #[test]

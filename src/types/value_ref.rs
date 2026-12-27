@@ -17,7 +17,7 @@ use crate::{
         column::datetime64::to_datetime,
         decimal::Decimal,
         value::{decode_ipv4, decode_ipv6, AppDate, AppDateTime},
-        DateTimeType, Enum16, Enum8, SqlType, Value,
+        DateTimeType, Enum16, Enum8, SqlType, Value, WideDecimal,
     },
 };
 
@@ -44,6 +44,9 @@ pub enum ValueRef<'a> {
     Nullable(Either<&'static SqlType, Box<ValueRef<'a>>>),
     Array(&'static SqlType, Arc<Vec<ValueRef<'a>>>),
     Decimal(Decimal),
+    /// A `Decimal` of more than 18 digits: its unscaled integer as the column stores it, its
+    /// precision and its scale. Read it as a [`WideDecimal`].
+    WideDecimal(&'a [u8], u8, u8),
     Ipv4([u8; 4]),
     Ipv6([u8; 16]),
     Uuid([u8; 16]),
@@ -106,6 +109,9 @@ impl<'a> PartialEq for ValueRef<'a> {
             (ValueRef::Array(ta, a), ValueRef::Array(tb, b)) => *ta == *tb && *a == *b,
             (ValueRef::Tuple(a), ValueRef::Tuple(b)) => *a == *b,
             (ValueRef::Decimal(a), ValueRef::Decimal(b)) => *a == *b,
+            (ValueRef::WideDecimal(a, ap, a_s), ValueRef::WideDecimal(b, bp, b_s)) => {
+                WideDecimal::from_stored(a, *ap, *a_s) == WideDecimal::from_stored(b, *bp, *b_s)
+            }
             (ValueRef::Enum8(a0, a1), ValueRef::Enum8(b0, b1)) => *a1 == *b1 && *a0 == *b0,
             (ValueRef::Enum16(a0, a1), ValueRef::Enum16(b0, b1)) => *a1 == *b1 && *a0 == *b0,
             (ValueRef::DateTime64(this, this_params), ValueRef::DateTime64(that, that_params)) => {
@@ -194,6 +200,9 @@ impl<'a> fmt::Display for ValueRef<'a> {
                 write!(f, "[{}]", cells.join(", "))
             }
             ValueRef::Decimal(v) => fmt::Display::fmt(v, f),
+            ValueRef::WideDecimal(stored, precision, scale) => {
+                fmt::Display::fmt(&WideDecimal::from_stored(stored, *precision, *scale), f)
+            }
             ValueRef::Ipv4(v) => {
                 write!(f, "{}", decode_ipv4(v))
             }
@@ -249,6 +258,7 @@ impl<'a> From<ValueRef<'a>> for SqlType {
             },
             ValueRef::Array(t, _) => SqlType::Array(t),
             ValueRef::Decimal(v) => SqlType::Decimal(v.precision, v.scale),
+            ValueRef::WideDecimal(_, precision, scale) => SqlType::Decimal(precision, scale),
             ValueRef::Enum8(values, _) => SqlType::Enum8(values),
             ValueRef::Enum16(values, _) => SqlType::Enum16(values),
             ValueRef::Ipv4(_) => SqlType::Ipv4,
@@ -333,6 +343,9 @@ impl<'a> From<ValueRef<'a>> for Value {
                 Value::Array(t, Arc::new(value_list))
             }
             ValueRef::Decimal(v) => Value::Decimal(v),
+            ValueRef::WideDecimal(stored, precision, scale) => {
+                WideDecimal::from_stored(stored, precision, scale).into()
+            }
             ValueRef::Enum8(e_v, v) => Value::Enum8(e_v, v),
             ValueRef::Enum16(e_v, v) => Value::Enum16(e_v, v),
             ValueRef::Ipv4(v) => Value::Ipv4(v),
@@ -435,6 +448,7 @@ impl<'a> From<&'a Value> for ValueRef<'a> {
                 ValueRef::Array(t, Arc::new(ref_vec))
             }
             Value::Decimal(v) => ValueRef::Decimal(v.clone()),
+            Value::WideDecimal(v) => ValueRef::WideDecimal(v.stored(), v.precision(), v.scale()),
             Value::Enum8(values, v) => ValueRef::Enum8(values.to_vec(), *v),
             Value::Enum16(values, v) => ValueRef::Enum16(values.to_vec(), *v),
             Value::Ipv4(v) => ValueRef::Ipv4(*v),

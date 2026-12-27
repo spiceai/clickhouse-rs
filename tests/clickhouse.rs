@@ -11,7 +11,7 @@ use chrono_tz::Tz;
 use clickhouse_rs::{
     errors::Error,
     row,
-    types::{Complex, Decimal, Enum16, Enum8, FromSql, SqlType, Value, ValueRef},
+    types::{Complex, Decimal, Enum16, Enum8, FromSql, SqlType, Value, ValueRef, WideDecimal},
     Block, Options, Pool,
 };
 use futures_util::{
@@ -1737,6 +1737,35 @@ async fn test_decimal() -> Result<(), Error> {
     assert_eq!(1.234, x.into());
     assert_eq!(Some(1.23), ox.map(|v| v.into()));
     assert_eq!(None, ox0);
+
+    Ok(())
+}
+
+#[cfg(feature = "tokio_io")]
+#[tokio::test]
+async fn test_wide_decimal() -> Result<(), Error> {
+    let pool = Pool::new(database_url());
+    let mut c = pool.get_handle().await?;
+    let block = c
+        .query(
+            "SELECT toDecimal128('-9999999999999999999999999999.9999999999', 10) AS d38,
+                    CAST(NULL AS Nullable(Decimal(38, 10))) AS n38,
+                    toDecimal256('-0.05', 2) AS small76,
+                    toDecimal256('1' || repeat('0', 60), 2) AS large76",
+        )
+        .fetch_all()
+        .await?;
+
+    let d38: WideDecimal = block.get(0, "d38")?;
+    let n38: Option<WideDecimal> = block.get(0, "n38")?;
+    let small76: WideDecimal = block.get(0, "small76")?;
+    let large76: WideDecimal = block.get(0, "large76")?;
+
+    assert_eq!(d38.to_string(), "-9999999999999999999999999999.9999999999");
+    assert_eq!((d38.precision(), d38.scale()), (38, 10));
+    assert_eq!(n38, None);
+    assert_eq!(small76.to_string(), "-0.05");
+    assert_eq!(large76.to_string(), format!("1{}.00", "0".repeat(60)));
 
     Ok(())
 }

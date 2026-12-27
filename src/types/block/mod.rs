@@ -469,6 +469,8 @@ mod test {
         let mut cases: Vec<(&str, usize, Vec<u8>)> = [
             "UInt8",
             "UInt64",
+            "Decimal(38, 0)",
+            "Decimal(76, 0)",
             "Date",
             "DateTime64(3, 'UTC')",
             "String",
@@ -509,6 +511,7 @@ mod test {
             ("FixedString(16)", usize::MAX / 8, Vec::new()),
             ("IPv6", usize::MAX / 8, Vec::new()),
             ("UInt64", usize::MAX / 4, Vec::new()),
+            ("Decimal(38, 0)", usize::MAX / 8, Vec::new()),
             // Version 1, a `UInt8` index with its own keys, an empty dictionary, and fewer
             // or more keys than rows.
             (
@@ -540,6 +543,69 @@ mod test {
                 ),
                 "{type_name}: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn a_decimal_of_more_than_18_digits_decodes_exactly() {
+        use crate::types::{Decimal, WideDecimal};
+
+        let mut data = vec![0_u8, 0, 1];
+        data.extend((-99_999_999_999_999_999_999_999_999_999_999_999_999_i128).to_le_bytes());
+        data.extend(25_000_000_000_i128.to_le_bytes());
+        data.extend([0_u8; 16]);
+        let source = one_column_block("Nullable(Decimal(38, 10))", 3, &data);
+        let block = Block::<Simple>::load(&mut Cursor::new(&source), Tz::UTC, false).unwrap();
+        let values: Vec<Option<String>> = (0..3)
+            .map(|row| {
+                block
+                    .get::<Option<WideDecimal>, _>(row, "c")
+                    .unwrap()
+                    .map(|v| v.to_string())
+            })
+            .collect();
+        assert_eq!(
+            values,
+            [
+                Some("-9999999999999999999999999999.9999999999".to_string()),
+                Some("2.5000000000".to_string()),
+                None
+            ]
+        );
+        assert!(block.get::<Option<Decimal>, _>(0, "c").is_err());
+        assert!(block.get_column("c").unwrap().iter::<Decimal>().is_err());
+
+        // 10^40 in 32 bytes, in an array.
+        let mut ten_to_the_40 = [0_u8; 32];
+        ten_to_the_40[..17].copy_from_slice(&[
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x61, 0xf5, 0xb9, 0xab, 0xbf, 0xa4, 0x5c, 0xc3, 0xf1,
+            0x29, 0x63, 0x1d,
+        ]);
+        let mut data = 2_u64.to_le_bytes().to_vec();
+        data.extend([0xff_u8; 32]);
+        data.extend(ten_to_the_40);
+        let source = one_column_block("Array(Decimal(76, 2))", 1, &data);
+        let block = Block::<Simple>::load(&mut Cursor::new(&source), Tz::UTC, false).unwrap();
+        assert_eq!(
+            block.get::<Cell, _>(0, "c").unwrap().0,
+            "[-0.01, 100000000000000000000000000000000000000.00]"
+        );
+
+        // Blocks are joined through the column built from the type, not from the bytes.
+        let joined = Block::concat(&[block.clone(), block]);
+        assert_eq!(joined.row_count(), 2);
+        assert_eq!(
+            joined.get::<Cell, _>(1, "c").unwrap().0,
+            "[-0.01, 100000000000000000000000000000000000000.00]"
+        );
+    }
+
+    /// The text of a value of any type.
+    struct Cell(String);
+
+    impl<'a> crate::types::FromSql<'a> for Cell {
+        fn from_sql(value: crate::types::ValueRef<'a>) -> crate::types::FromSqlResult<Self> {
+            Ok(Cell(value.to_string()))
         }
     }
 

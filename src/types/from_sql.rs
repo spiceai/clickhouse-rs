@@ -12,7 +12,7 @@ use crate::{
     types::{
         column::datetime64::to_datetime,
         value::{decode_ipv4, decode_ipv6},
-        Decimal, Enum16, Enum8, SqlType, ValueRef,
+        Decimal, Enum16, Enum8, SqlType, ValueRef, WideDecimal,
     },
 };
 
@@ -49,6 +49,23 @@ impl<'a> FromSql<'a> for Decimal {
                 Err(Error::FromSql(FromSqlError::InvalidType {
                     src: from,
                     dst: "Decimal".into(),
+                }))
+            }
+        }
+    }
+}
+
+impl<'a> FromSql<'a> for WideDecimal {
+    fn from_sql(value: ValueRef<'a>) -> FromSqlResult<Self> {
+        match value {
+            ValueRef::WideDecimal(stored, precision, scale) => {
+                Ok(WideDecimal::from_stored(stored, precision, scale))
+            }
+            _ => {
+                let from = SqlType::from(value.clone()).to_string();
+                Err(Error::FromSql(FromSqlError::InvalidType {
+                    src: from,
+                    dst: "WideDecimal".into(),
                 }))
             }
         }
