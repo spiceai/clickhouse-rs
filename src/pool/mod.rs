@@ -36,8 +36,11 @@ impl Inner {
     }
 
     fn wake_tasks(&self) {
-        while let Some(task) = self.tasks.pop() {
-            task.wake()
+        // A woken task that finds nothing free registers again, and must not be woken again here.
+        for _ in 0..self.tasks.len() {
+            if let Some(task) = self.tasks.pop() {
+                task.wake()
+            }
         }
     }
 
@@ -213,30 +216,28 @@ impl Pool {
         cx: &mut Context<'_>,
     ) -> Poll<Result<ClientHandle>> {
         loop {
-            if let Some(attempt) = connecting {
-                return match attempt.future.poll_unpin(cx) {
-                    Poll::Pending => Poll::Pending,
-                    Poll::Ready(result) => {
-                        let result = result.map(|client| self.check_out(client));
-                        *connecting = None;
-                        Poll::Ready(result)
-                    }
-                };
-            }
-
             if let Some(client) = self.inner.idle.pop() {
+                *connecting = None;
                 return Poll::Ready(Ok(self.check_out(client)));
             }
-
-            *connecting = self.connect();
-            if connecting.is_some() {
-                continue;
+            if connecting.is_none() {
+                *connecting = self.connect();
             }
 
             self.inner.tasks.push(cx.waker().clone());
             // What became free before the waker was in place woke nobody.
-            if self.inner.idle.is_empty() && self.inner.conn_count() >= self.max {
-                return Poll::Pending;
+            if !self.inner.idle.is_empty() {
+                continue;
+            }
+            match connecting {
+                Some(attempt) => {
+                    let result = std::task::ready!(attempt.future.poll_unpin(cx));
+                    let result = result.map(|client| self.check_out(client));
+                    *connecting = None;
+                    return Poll::Ready(result);
+                }
+                None if self.inner.conn_count() < self.max => {}
+                None => return Poll::Pending,
             }
         }
     }
@@ -318,7 +319,8 @@ mod test {
 
     use crate::{errors::Result, test_misc::DATABASE_URL, Block, Options};
 
-    use super::Pool;
+    use super::{Client, Pool};
+    use crate::types::IntoOptions;
     use url::Url;
 
     #[tokio::test]
@@ -502,6 +504,27 @@ mod test {
             drop(handle);
             assert_eq!(pool.info().ongoing, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn a_waiter_takes_a_returned_connection_while_its_own_stalls() {
+        let pool = Pool::new(format!("{}&pool_min=1&pool_max=2", server(true).await));
+        let held = pool.get_handle().await.unwrap();
+        // The second host accepts the connection and never answers.
+        let silent = server(false).await;
+        let mut stalled = pool.get_handle();
+        let options = Options::from_str(&silent).unwrap().into_options_src();
+        stalled.connecting = pool.connect().map(|mut attempt| {
+            attempt.future = Box::pin(Client::open(options, None));
+            attempt
+        });
+        let waiter = tokio::spawn(stalled);
+        tokio::task::yield_now().await;
+        drop(held);
+        let handle = waiter.await.unwrap();
+        assert!(handle.is_ok());
+        let info = pool.info();
+        assert_eq!((info.ongoing, info.connecting), (1, 0));
     }
 
     #[tokio::test]

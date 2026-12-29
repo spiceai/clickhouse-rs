@@ -13,7 +13,7 @@ use crate::{
 /// Future that resolves to a `ClientHandle`.
 pub struct GetHandle {
     pool: Pool,
-    connecting: Option<Connecting>,
+    pub(in crate::pool) connecting: Option<Connecting>,
 }
 
 impl GetHandle {
