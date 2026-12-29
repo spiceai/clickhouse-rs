@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     io::ErrorKind,
     pin::Pin,
     task::{self, Poll},
@@ -35,12 +34,13 @@ pub(crate) enum BlockStreamState {
 
 impl<'a> Drop for BlockStream<'a> {
     fn drop(&mut self) {
+        // However the stream ended, the client can run another query.
+        if !self.client.pool.is_attached() && self.client.pool.is_some() {
+            self.client.pool.attach();
+        }
+
         match self.state {
             BlockStreamState::Reading => {
-                if !self.client.pool.is_attached() {
-                    self.client.pool.attach();
-                }
-
                 if let Some(mut transport) = self.inner.take_transport() {
                     transport.inconsistent = true;
                     self.client.inner = Some(transport);
@@ -77,16 +77,15 @@ impl<'a> Stream for BlockStream<'a> {
         loop {
             match self.state {
                 BlockStreamState::Reading => {}
-                BlockStreamState::Finished => return Poll::Ready(None),
-                BlockStreamState::Error => {
-                    return Poll::Ready(Some(Err(Error::Other(Cow::Borrowed(
-                        "Attempt to read from broken transport",
-                    )))))
-                }
+                // An error is reported once, when it happens.
+                BlockStreamState::Finished | BlockStreamState::Error => return Poll::Ready(None),
             };
 
             let packet = match self.inner.poll_next_unpin(cx) {
-                Poll::Ready(Some(Err(err))) => return Poll::Ready(Some(Err(err.into()))),
+                Poll::Ready(Some(Err(err))) => {
+                    self.state = BlockStreamState::Error;
+                    return Poll::Ready(Some(Err(err.into())));
+                }
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
                     self.state = BlockStreamState::Error;
@@ -116,7 +115,10 @@ impl<'a> Stream for BlockStream<'a> {
                         return Poll::Ready(Some(Ok(block)));
                     }
                 }
-                _ => return Poll::Ready(Some(Err(Error::Driver(DriverError::UnexpectedPacket)))),
+                _ => {
+                    self.state = BlockStreamState::Error;
+                    return Poll::Ready(Some(Err(Error::Driver(DriverError::UnexpectedPacket))));
+                }
             }
         }
     }

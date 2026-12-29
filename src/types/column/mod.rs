@@ -54,6 +54,7 @@ mod string;
 mod string_pool;
 mod tuple;
 mod util;
+mod wide_decimal;
 
 /// Represents Clickhouse Column
 pub struct Column<K: ColumnType> {
@@ -297,7 +298,9 @@ impl<K: ColumnType> Column<K> {
                 let string_column = self.cast_to(SqlType::String)?;
                 string_column.cast_to(SqlType::FixedString(n))
             }
-            (SqlType::Decimal(dst_p, dst_s), SqlType::Decimal(_, _)) => {
+            (SqlType::Decimal(dst_p, dst_s), SqlType::Decimal(src_p, _))
+                if dst_p <= 18 && src_p <= 18 =>
+            {
                 let name = self.name().to_owned();
                 let nobits = NoBits::from_precision(dst_p).unwrap();
                 let adapter = DecimalAdapter {
@@ -370,8 +373,8 @@ impl<K: ColumnType> Column<K> {
             }
             (
                 SqlType::Nullable(SqlType::Decimal(dst_p, dst_s)),
-                SqlType::Nullable(SqlType::Decimal(_, _)),
-            ) => {
+                SqlType::Nullable(SqlType::Decimal(src_p, _)),
+            ) if *dst_p <= 18 && *src_p <= 18 => {
                 let name = self.name().to_owned();
                 let nobits = NoBits::from_precision(*dst_p).unwrap();
                 let adapter = NullableDecimalAdapter {

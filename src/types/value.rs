@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::types::{
     column::datetime64::{to_datetime, DEFAULT_TZ},
     decimal::{Decimal, NoBits},
+    wide_decimal::{wide_decimal_width, WideDecimal},
     DateConverter, DateTimeType, Enum16, Enum8, HasSqlType, SqlType,
 };
 
@@ -50,6 +51,8 @@ pub enum Value {
     Nullable(Either<&'static SqlType, Box<Value>>),
     Array(&'static SqlType, Arc<Vec<Value>>),
     Decimal(Decimal),
+    /// A `Decimal` of more than 18 digits.
+    WideDecimal(Box<WideDecimal>),
     Enum8(Vec<(String, i8)>, Enum8),
     Enum16(Vec<(String, i16)>, Enum16),
     Map(
@@ -74,6 +77,8 @@ impl Hash for Value {
             Self::UInt32(i) => i.hash(state),
             Self::UInt64(i) => i.hash(state),
             Self::UInt128(i) => i.hash(state),
+            Self::Decimal(d) => d.hash(state),
+            Self::WideDecimal(d) => d.hash(state),
             Self::Date(d) => d.hash(state),
             Self::Date32(d) => d.hash(state),
             Self::DateTime(t, _) => t.hash(state),
@@ -113,6 +118,7 @@ impl PartialEq for Value {
             (Value::Nullable(a), Value::Nullable(b)) => *a == *b,
             (Value::Array(ta, a), Value::Array(tb, b)) => *ta == *tb && *a == *b,
             (Value::Decimal(a), Value::Decimal(b)) => *a == *b,
+            (Value::WideDecimal(a), Value::WideDecimal(b)) => *a == *b,
             (Value::Enum8(values_a, val_a), Value::Enum8(values_b, val_b)) => {
                 *values_a == *values_b && *val_a == *val_b
             }
@@ -180,6 +186,9 @@ impl Value {
             SqlType::DateTime(_) => 0_u32.to_date(*DEFAULT_TZ).into(),
             SqlType::Nullable(inner) => Value::Nullable(Either::Left(inner)),
             SqlType::Array(inner) => Value::Array(inner, Arc::new(Vec::default())),
+            SqlType::Decimal(precision, scale) if wide_decimal_width(precision).is_some() => {
+                WideDecimal::from_stored(&[], precision, scale).into()
+            }
             SqlType::Decimal(precision, scale) => Value::Decimal(Decimal {
                 underlying: 0,
                 precision,
@@ -271,6 +280,7 @@ impl fmt::Display for Value {
                 write!(f, "[{}]", cells.join(", "))
             }
             Value::Decimal(v) => fmt::Display::fmt(v, f),
+            Value::WideDecimal(v) => fmt::Display::fmt(v, f),
             Value::Ipv4(v) => {
                 write!(f, "{}", decode_ipv4(v))
             }
@@ -333,6 +343,7 @@ impl From<Value> for SqlType {
             },
             Value::Array(t, _) => SqlType::Array(t),
             Value::Decimal(v) => SqlType::Decimal(v.precision, v.scale),
+            Value::WideDecimal(v) => SqlType::Decimal(v.precision(), v.scale()),
             Value::Ipv4(_) => SqlType::Ipv4,
             Value::Ipv6(_) => SqlType::Ipv6,
             Value::Uuid(_) => SqlType::Uuid,
@@ -477,6 +488,12 @@ impl<K, V> From<HashMap<K, V>> for Value
             V::get_sql_type().into(),
             Arc::new(res),
         )
+    }
+}
+
+impl From<WideDecimal> for Value {
+    fn from(v: WideDecimal) -> Value {
+        Value::WideDecimal(Box::new(v))
     }
 }
 

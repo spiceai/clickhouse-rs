@@ -20,6 +20,7 @@ pub use self::{
     query_result::QueryResult,
     value::Value,
     value_ref::ValueRef,
+    wide_decimal::WideDecimal,
 };
 
 pub(crate) use self::{
@@ -51,6 +52,7 @@ pub(crate) mod query_result_owned;
 mod decimal;
 mod enums;
 mod options;
+mod wide_decimal;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub(crate) struct Progress {
