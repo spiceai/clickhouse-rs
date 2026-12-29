@@ -4,27 +4,32 @@ use std::{
     task::{Context, Poll},
 };
 
-use pin_project::pin_project;
-
-use crate::{errors::Result, pool::Pool, ClientHandle};
+use crate::{
+    errors::Result,
+    pool::{Connecting, Pool},
+    ClientHandle,
+};
 
 /// Future that resolves to a `ClientHandle`.
-#[pin_project]
 pub struct GetHandle {
-    #[pin]
     pool: Pool,
+    connecting: Option<Connecting>,
 }
 
 impl GetHandle {
     pub(crate) fn new(pool: &Pool) -> Self {
-        Self { pool: pool.clone() }
+        Self {
+            pool: pool.clone(),
+            connecting: None,
+        }
     }
 }
 
 impl Future for GetHandle {
     type Output = Result<ClientHandle>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.project().pool.poll(cx)
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        this.pool.poll(&mut this.connecting, cx)
     }
 }
