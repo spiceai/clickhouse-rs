@@ -23,15 +23,24 @@ mod futures;
 pub(crate) struct Inner {
     idle: crossbeam::queue::ArrayQueue<ClientHandle>,
     tasks: crossbeam::queue::SegQueue<Waker>,
+    /// Connections in use.
     ongoing: atomic::AtomicUsize,
-    connecting: atomic::AtomicUsize,
+    /// Every connection of the pool: being opened, idle, or in use. One count, because the
+    /// maximum could be passed by adding up counts that change in between.
+    total: atomic::AtomicUsize,
     hosts: Vec<Url>,
     connections_num: atomic::AtomicUsize,
 }
 
 impl Inner {
+    /// A connection in use was dropped.
     pub(crate) fn release_conn(&self) {
         self.ongoing.fetch_sub(1, Ordering::AcqRel);
+        self.discard();
+    }
+
+    fn discard(&self) {
+        self.total.fetch_sub(1, Ordering::AcqRel);
         self.wake_tasks();
     }
 
@@ -43,27 +52,21 @@ impl Inner {
             }
         }
     }
-
-    fn conn_count(&self) -> usize {
-        self.connecting.load(Ordering::Acquire) + self.established()
-    }
-
-    fn established(&self) -> usize {
-        self.idle.len() + self.ongoing.load(Ordering::Acquire)
-    }
 }
 
-/// A connection attempt, which counts against the pool's maximum until it is dropped. It belongs
-/// to the one `GetHandle` that waits for it, so its result always reaches a task that is waiting.
+/// A connection attempt. It belongs to the one `GetHandle` that waits for it, so its result always
+/// reaches a task that is waiting.
 pub(crate) struct Connecting {
     future: BoxFuture<'static, Result<ClientHandle>>,
     inner: Arc<Inner>,
+    connected: bool,
 }
 
 impl Drop for Connecting {
     fn drop(&mut self) {
-        self.inner.connecting.fetch_sub(1, Ordering::AcqRel);
-        self.inner.wake_tasks();
+        if !self.connected {
+            self.inner.discard();
+        }
     }
 }
 
@@ -128,7 +131,7 @@ pub struct Pool {
 
 #[derive(Debug)]
 struct PoolInfo {
-    connecting: usize,
+    total: usize,
     idle_len: usize,
     tasks_len: usize,
     ongoing: usize,
@@ -140,7 +143,7 @@ impl fmt::Debug for Pool {
         f.debug_struct("Pool")
             .field("min", &self.min)
             .field("max", &self.max)
-            .field("new connections count", &info.connecting)
+            .field("total connections count", &info.total)
             .field("idle connections count", &info.idle_len)
             .field("tasks count", &info.tasks_len)
             .field("ongoing connections count", &info.ongoing)
@@ -183,7 +186,7 @@ impl Pool {
             idle: crossbeam::queue::ArrayQueue::new(max),
             tasks: crossbeam::queue::SegQueue::new(),
             ongoing: atomic::AtomicUsize::new(0),
-            connecting: atomic::AtomicUsize::new(0),
+            total: atomic::AtomicUsize::new(0),
             connections_num: atomic::AtomicUsize::new(0),
             hosts,
         });
@@ -198,7 +201,7 @@ impl Pool {
 
     fn info(&self) -> PoolInfo {
         PoolInfo {
-            connecting: self.inner.connecting.load(Ordering::Acquire),
+            total: self.inner.total.load(Ordering::Acquire),
             idle_len: self.inner.idle.len(),
             tasks_len: self.inner.tasks.len(),
             ongoing: self.inner.ongoing.load(Ordering::Acquire),
@@ -216,9 +219,9 @@ impl Pool {
         cx: &mut Context<'_>,
     ) -> Poll<Result<ClientHandle>> {
         loop {
-            if let Some(client) = self.take_idle() {
+            if let Some(client) = self.inner.idle.pop() {
                 *connecting = None;
-                return Poll::Ready(Ok(client));
+                return Poll::Ready(Ok(self.check_out(client)));
             }
             if connecting.is_none() {
                 *connecting = self.connect();
@@ -232,11 +235,12 @@ impl Pool {
             match connecting {
                 Some(attempt) => {
                     let result = std::task::ready!(attempt.future.poll_unpin(cx));
+                    attempt.connected = result.is_ok();
                     let result = result.map(|client| self.check_out(client));
                     *connecting = None;
                     return Poll::Ready(result);
                 }
-                None if self.inner.conn_count() < self.max => {}
+                None if self.inner.total.load(Ordering::Acquire) < self.max => {}
                 None => return Poll::Pending,
             }
         }
@@ -245,14 +249,15 @@ impl Pool {
     /// Starts a connection attempt, unless the pool is at its maximum.
     fn connect(&self) -> Option<Connecting> {
         self.inner
-            .connecting
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |connecting| {
-                (connecting + self.inner.established() < self.max).then_some(connecting + 1)
+            .total
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |total| {
+                (total < self.max).then_some(total + 1)
             })
             .ok()?;
         Some(Connecting {
             future: self.new_connection(),
             inner: self.inner.clone(),
+            connected: false,
         })
     }
 
@@ -262,28 +267,10 @@ impl Pool {
         Box::pin(async move { Client::open(source, pool).await })
     }
 
-    /// The connection counts as in use before it stops counting as idle, so that no other task
-    /// sees room for one more in between.
-    fn take_idle(&self) -> Option<ClientHandle> {
-        if self.inner.idle.is_empty() {
-            return None;
-        }
-        self.inner.ongoing.fetch_add(1, Ordering::AcqRel);
-        let client = self.inner.idle.pop();
-        if client.is_none() {
-            self.inner.release_conn();
-        }
-        client.map(|client| self.attach(client))
-    }
-
-    fn check_out(&self, client: ClientHandle) -> ClientHandle {
-        self.inner.ongoing.fetch_add(1, Ordering::AcqRel);
-        self.attach(client)
-    }
-
-    fn attach(&self, mut client: ClientHandle) -> ClientHandle {
+    fn check_out(&self, mut client: ClientHandle) -> ClientHandle {
         client.pool = PoolBinding::Attached(self.clone());
         client.set_inside(false);
+        self.inner.ongoing.fetch_add(1, Ordering::AcqRel);
         client
     }
 
@@ -294,10 +281,16 @@ impl Pool {
         client.pool = PoolBinding::None;
         client.set_inside(true);
 
-        if self.inner.idle.len() < min && is_attached && client.inner.is_some() {
-            let _ = self.inner.idle.push(client);
+        let kept = self.inner.idle.len() < min
+            && is_attached
+            && client.inner.is_some()
+            && self.inner.idle.push(client).is_ok();
+        if kept {
+            self.inner.ongoing.fetch_sub(1, Ordering::AcqRel);
+            self.inner.wake_tasks();
+        } else {
+            self.inner.release_conn();
         }
-        self.inner.release_conn();
     }
 
     pub(crate) fn get_addr(&self) -> &Url {
@@ -495,14 +488,14 @@ mod test {
         assert!(wait_in_tasks(&pool, 8).await.iter().all(|r| r.is_err()));
         // They try at the same time, not one after the other.
         assert!(start.elapsed() < Duration::from_millis(900));
-        assert_eq!(pool.inner.conn_count(), 0);
+        assert_eq!(pool.info().total, 0);
     }
 
     #[tokio::test]
     async fn waiters_over_the_maximum_get_their_turn_after_a_failure() {
         let pool = Pool::new(format!("{}&pool_min=1&pool_max=2", server(false).await));
         assert!(wait_in_tasks(&pool, 5).await.iter().all(|r| r.is_err()));
-        assert_eq!(pool.inner.conn_count(), 0);
+        assert_eq!(pool.info().total, 0);
     }
 
     #[tokio::test]
@@ -520,7 +513,8 @@ mod test {
                 .unwrap();
             assert_eq!(handle.is_ok(), hello);
             drop(handle);
-            assert_eq!(pool.info().ongoing, 0);
+            let info = pool.info();
+            assert_eq!((info.ongoing, info.total), (0, info.idle_len));
         }
     }
 
@@ -542,7 +536,7 @@ mod test {
         let handle = waiter.await.unwrap();
         assert!(handle.is_ok());
         let info = pool.info();
-        assert_eq!((info.ongoing, info.connecting), (1, 0));
+        assert_eq!((info.ongoing, info.total), (1, 1));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -567,7 +561,6 @@ mod test {
             .expect("every waiter finishes");
         assert!(results.iter().all(|r| r.is_ok()));
         let info = pool.info();
-        assert_eq!((info.ongoing, info.connecting), (0, 0));
-        assert!(info.idle_len <= 1);
+        assert_eq!((info.ongoing, info.total), (0, info.idle_len));
     }
 }
