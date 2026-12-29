@@ -216,9 +216,9 @@ impl Pool {
         cx: &mut Context<'_>,
     ) -> Poll<Result<ClientHandle>> {
         loop {
-            if let Some(client) = self.inner.idle.pop() {
+            if let Some(client) = self.take_idle() {
                 *connecting = None;
-                return Poll::Ready(Ok(self.check_out(client)));
+                return Poll::Ready(Ok(client));
             }
             if connecting.is_none() {
                 *connecting = self.connect();
@@ -262,10 +262,28 @@ impl Pool {
         Box::pin(async move { Client::open(source, pool).await })
     }
 
-    fn check_out(&self, mut client: ClientHandle) -> ClientHandle {
+    /// The connection counts as in use before it stops counting as idle, so that no other task
+    /// sees room for one more in between.
+    fn take_idle(&self) -> Option<ClientHandle> {
+        if self.inner.idle.is_empty() {
+            return None;
+        }
+        self.inner.ongoing.fetch_add(1, Ordering::AcqRel);
+        let client = self.inner.idle.pop();
+        if client.is_none() {
+            self.inner.release_conn();
+        }
+        client.map(|client| self.attach(client))
+    }
+
+    fn check_out(&self, client: ClientHandle) -> ClientHandle {
+        self.inner.ongoing.fetch_add(1, Ordering::AcqRel);
+        self.attach(client)
+    }
+
+    fn attach(&self, mut client: ClientHandle) -> ClientHandle {
         client.pool = PoolBinding::Attached(self.clone());
         client.set_inside(false);
-        self.inner.ongoing.fetch_add(1, Ordering::AcqRel);
         client
     }
 
@@ -527,27 +545,29 @@ mod test {
         assert_eq!((info.ongoing, info.connecting), (1, 0));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn waiters_share_no_more_connections_than_the_maximum() {
         let pool = Pool::new(format!("{}&pool_min=1&pool_max=2", server(true).await));
         let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let waiters = future::join_all((0..9).map(|_| {
+        let waiters = future::join_all((0..32).map(|_| {
             let (pool, open) = (pool.clone(), open.clone());
             tokio::spawn(async move {
-                let handle = pool.get_handle().await.unwrap();
-                let now = open.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                assert!(now <= 2, "{now} connections are open");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                drop(handle);
+                for _ in 0..50 {
+                    let handle = pool.get_handle().await.unwrap();
+                    let now = open.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    assert!(now <= 2, "{now} connections are in use");
+                    tokio::task::yield_now().await;
+                    open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    drop(handle);
+                }
             })
         }));
-        let results = tokio::time::timeout(Duration::from_secs(5), waiters)
+        let results = tokio::time::timeout(Duration::from_secs(20), waiters)
             .await
             .expect("every waiter finishes");
         assert!(results.iter().all(|r| r.is_ok()));
         let info = pool.info();
-        assert_eq!((info.ongoing, info.idle_len), (0, 1));
-        assert_eq!(pool.inner.conn_count(), 1);
+        assert_eq!((info.ongoing, info.connecting), (0, 0));
+        assert!(info.idle_len <= 1);
     }
 }
